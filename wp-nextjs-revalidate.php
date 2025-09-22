@@ -3,9 +3,13 @@
  * Plugin Name: WP Next.js Revalidate
  * Plugin URI: https://github.com/johnsi15/wp-nextjs-revalidate
  * Description: WordPress plugin to trigger Next.js revalidation via webhooks with custom tags and content types
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: John Serrano
+ * Author URI: https://johnserrano.co
  * License: MIT
+ * Requires at least: 5.0
+ * Tested up to: 6.4
+ * Requires PHP: 7.4
  */
 
 // Prevent direct access
@@ -14,7 +18,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define plugin constants
-define('WP_NEXTJS_REVALIDATE_VERSION', '1.1.0');
+define('WP_NEXTJS_REVALIDATE_VERSION', '1.2.0');
 define('WP_NEXTJS_REVALIDATE_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('WP_NEXTJS_REVALIDATE_PLUGIN_PATH', plugin_dir_path(__FILE__));
 
@@ -29,6 +33,7 @@ class WPNextJSRevalidate {
         add_action('wp_ajax_wp_nextjs_add_webhook', array($this, 'add_webhook'));
         add_action('wp_ajax_wp_nextjs_delete_webhook', array($this, 'delete_webhook'));
         add_action('wp_ajax_wp_nextjs_save_global_settings', array($this, 'save_global_settings'));
+        add_action('admin_notices', array($this, 'show_admin_notices'));
         
         // Initialize webhooks
         $this->init_webhooks();
@@ -74,6 +79,12 @@ class WPNextJSRevalidate {
                     });
                     break;
                     
+                case 'transition_post_status':
+                    add_action($hook_event, function($new_status, $old_status, $post) use ($webhook, $content_types) {
+                        $this->handle_post_transition($new_status, $old_status, $post, $webhook, $content_types);
+                    }, 10, 3);
+                    break;
+                    
                 case 'created_term':
                 case 'edited_term':
                 case 'delete_term':
@@ -94,6 +105,11 @@ class WPNextJSRevalidate {
     }
     
     private function handle_post_hook($post_id, $webhook, $content_types) {
+        // Critical validations first
+        if ((defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) || (defined('DOING_CRON') && DOING_CRON)) {
+            return;
+        }
+        
         // Avoid infinite loops and revisions
         if (wp_is_post_revision($post_id)) {
             return;
@@ -105,21 +121,66 @@ class WPNextJSRevalidate {
             return;
         }
         
+        // Avoid inherit posts (attachments, revisions)
+        if ($post->post_status === 'inherit') {
+            return;
+        }
+        
         // Check if post type is allowed
         if (!empty($content_types) && !in_array($post->post_type, $content_types)) {
             return;
         }
         
-        // Only process published posts unless specified otherwise
+        // Only process allowed post statuses
         $allowed_statuses = isset($webhook['post_statuses']) ? $webhook['post_statuses'] : array('publish');
         if (!in_array($post->post_status, $allowed_statuses)) {
             return;
         }
         
-        $this->send_webhook($webhook);
+        $this->send_webhook($webhook, $post);
+    }
+    
+    private function handle_post_transition($new_status, $old_status, $post, $webhook, $content_types) {
+        // Critical validations first
+        if ((defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) || (defined('DOING_CRON') && DOING_CRON)) {
+            return;
+        }
+
+        // Ignore drafts that remain drafts
+        if ('draft' === $new_status && 'draft' === $old_status) {
+            return;
+        }
+
+        // Ignore inherit posts (attachments, revisions)
+        if ('inherit' === $new_status) {
+            return;
+        }
+
+        // Avoid revisions
+        if (wp_is_post_revision($post->ID)) {
+            return;
+        }
+
+        // Check if post type is allowed
+        if (!empty($content_types) && !in_array($post->post_type, $content_types)) {
+            return;
+        }
+
+        // Check allowed statuses
+        $allowed_statuses = isset($webhook['post_statuses']) ? $webhook['post_statuses'] : array('publish');
+        if (!in_array($new_status, $allowed_statuses)) {
+            return;
+        }
+
+        $this->send_webhook($webhook, $post);
     }
     
     private function handle_term_hook($term_id, $taxonomy, $webhook) {
+        // Critical validations
+        if ((defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) || (defined('DOING_CRON') && DOING_CRON)) {
+            return;
+        }
+        
         $term = get_term($term_id);
         
         if (!$term || is_wp_error($term)) {
@@ -133,19 +194,28 @@ class WPNextJSRevalidate {
             return;
         }
         
-        $this->send_webhook($webhook);
+        $this->send_webhook($webhook, null, $term);
     }
     
     private function get_global_secret() {
+        // First try to use HEADLESS_SECRET if defined
         if (defined('HEADLESS_SECRET')) {
             return HEADLESS_SECRET;
         }
-
+        
+        // If not, use the secret configured in the plugin
         $settings = get_option($this->option_name, array());
         return isset($settings['global_secret']) ? $settings['global_secret'] : '';
     }
     
-    private function send_webhook($webhook) {
+    private function get_default_webhook_url() {
+        if (defined('HEADLESS_URL')) {
+            return rtrim(HEADLESS_URL, '/') . '/api/revalidate';
+        }
+        return '';
+    }
+    
+    private function send_webhook($webhook, $post = null, $term = null) {
         $url = isset($webhook['url']) ? $webhook['url'] : '';
         $tags = isset($webhook['tags']) ? $webhook['tags'] : array();
         $paths = isset($webhook['paths']) ? $webhook['paths'] : array();
@@ -156,7 +226,8 @@ class WPNextJSRevalidate {
                  : $this->get_global_secret();
         
         if (empty($url)) {
-            return;
+            $this->log_error('Webhook URL is empty', $webhook);
+            return false;
         }
         
         $body = array();
@@ -177,6 +248,11 @@ class WPNextJSRevalidate {
             $headers['X-Headless-Secret-Key'] = $secret;
         }
         
+        // Log the request for debugging
+        if (defined('WP_DEBUG') && WP_DEBUG) {
+            error_log('WP Next.js Revalidate: Sending webhook to ' . $url . ' with body: ' . json_encode($body));
+        }
+        
         $response = wp_remote_request($url, array(
             'method' => 'PUT',
             'headers' => $headers,
@@ -184,9 +260,59 @@ class WPNextJSRevalidate {
             'timeout' => 15,
         ));
         
-        // Log response for debugging
+        // Enhanced error handling and logging
         if (is_wp_error($response)) {
-            error_log('WP Next.js Revalidate Error: ' . $response->get_error_message());
+            $error_message = 'WP Next.js Revalidate Error: ' . $response->get_error_message();
+            $this->log_error($error_message, $webhook);
+            return false;
+        }
+        
+        $response_code = wp_remote_retrieve_response_code($response);
+        $response_body = wp_remote_retrieve_body($response);
+        
+        if ($response_code !== 200) {
+            $error_message = "WP Next.js Revalidate: HTTP $response_code response from webhook. Body: $response_body";
+            $this->log_error($error_message, $webhook);
+            return false;
+        }
+        
+        // Success logging
+        if (defined('WP_DEBUG') && WP_DEBUG) {
+            error_log('WP Next.js Revalidate: Webhook successful. Response: ' . $response_body);
+        }
+        
+        return true;
+    }
+    
+    private function log_error($message, $webhook = null) {
+        error_log($message);
+        
+        // Store error for admin notices if WP_DEBUG is enabled
+        if (defined('WP_DEBUG') && WP_DEBUG) {
+            $errors = get_transient('wp_nextjs_revalidate_errors');
+            if (!$errors) {
+                $errors = array();
+            }
+            
+            $errors[] = array(
+                'message' => $message,
+                'webhook' => $webhook ? $webhook['name'] : 'Unknown',
+                'time' => current_time('mysql')
+            );
+            
+            set_transient('wp_nextjs_revalidate_errors', $errors, 300); // 5 minutes
+        }
+    }
+    
+    public function show_admin_notices() {
+        if (defined('WP_DEBUG') && WP_DEBUG) {
+            $errors = get_transient('wp_nextjs_revalidate_errors');
+            if ($errors) {
+                foreach ($errors as $error) {
+                    echo '<div class="notice notice-error"><p><strong>Next.js Revalidate:</strong> ' . esc_html($error['message']) . '</p></div>';
+                }
+                delete_transient('wp_nextjs_revalidate_errors');
+            }
         }
     }
     
@@ -259,7 +385,8 @@ class WPNextJSRevalidate {
             
             wp_send_json_success(array(
                 'code' => $code,
-                'body' => $body
+                'body' => $body,
+                'message' => $code === 200 ? 'Webhook test successful!' : 'Webhook returned HTTP ' . $code
             ));
         }
     }
@@ -276,8 +403,8 @@ class WPNextJSRevalidate {
             'name' => sanitize_text_field($_POST['name']),
             'url' => sanitize_url($_POST['url']),
             'secret' => sanitize_text_field($_POST['secret']), // Individual secret (optional)
-            'tags' => array_map('sanitize_text_field', explode(',', $_POST['tags'])),
-            'paths' => array_map('sanitize_text_field', explode(',', $_POST['paths'])),
+            'tags' => array_filter(array_map('sanitize_text_field', explode(',', $_POST['tags']))),
+            'paths' => array_filter(array_map('sanitize_text_field', explode(',', $_POST['paths']))),
             'content_types' => isset($_POST['content_types']) ? array_map('sanitize_text_field', $_POST['content_types']) : array(),
             'taxonomies' => isset($_POST['taxonomies']) ? array_map('sanitize_text_field', $_POST['taxonomies']) : array(),
             'hook_events' => isset($_POST['hook_events']) ? array_map('sanitize_text_field', $_POST['hook_events']) : array(),
@@ -321,6 +448,7 @@ class WPNextJSRevalidate {
         $settings = get_option($this->option_name, array());
         $webhooks = isset($settings['webhooks']) ? $settings['webhooks'] : array();
         $global_secret = isset($settings['global_secret']) ? $settings['global_secret'] : '';
+        $default_url = $this->get_default_webhook_url();
         
         // Get all post types
         $post_types = get_post_types(array('public' => true), 'objects');
@@ -329,7 +457,20 @@ class WPNextJSRevalidate {
         $taxonomies = get_taxonomies(array('public' => true), 'objects');
         ?>
         <div class="wrap">
-            <h1>Next.js Revalidate Settings</h1>
+            <h1><?php echo esc_html(get_admin_page_title()); ?></h1>
+            
+            <?php if (defined('HEADLESS_SECRET') || defined('HEADLESS_URL')): ?>
+            <div class="notice notice-info">
+                <p><strong>Headless Configuration Detected:</strong>
+                <?php if (defined('HEADLESS_SECRET')): ?>
+                    ✅ HEADLESS_SECRET found
+                <?php endif; ?>
+                <?php if (defined('HEADLESS_URL')): ?>
+                    ✅ HEADLESS_URL found (<?php echo esc_html(HEADLESS_URL); ?>)
+                <?php endif; ?>
+                </p>
+            </div>
+            <?php endif; ?>
             
             <!-- Global Settings Section -->
             <div id="global-settings" style="background: #fff; padding: 20px; margin: 20px 0; border: 1px solid #ccd0d4;">
@@ -343,17 +484,24 @@ class WPNextJSRevalidate {
                             <td>
                                 <input type="text" id="global_secret" name="global_secret" class="regular-text" 
                                        value="<?php echo esc_attr($global_secret); ?>" 
-                                       placeholder="Enter your global secret key" />
+                                       placeholder="<?php echo defined('HEADLESS_SECRET') ? 'Using HEADLESS_SECRET from wp-config.php' : 'Enter your global secret key'; ?>" 
+                                       <?php echo defined('HEADLESS_SECRET') ? 'readonly' : ''; ?> />
                                 <p class="description">
-                                    This secret key will be used for all webhooks unless a specific secret is provided for individual webhooks.
+                                    <?php if (defined('HEADLESS_SECRET')): ?>
+                                        <strong>Using HEADLESS_SECRET from wp-config.php</strong> - This field is read-only.
+                                    <?php else: ?>
+                                        This secret key will be used for all webhooks unless a specific secret is provided for individual webhooks.
+                                    <?php endif; ?>
                                 </p>
                             </td>
                         </tr>
                     </table>
                     
+                    <?php if (!defined('HEADLESS_SECRET')): ?>
                     <p class="submit">
                         <input type="submit" class="button-primary" value="Save Global Settings" />
                     </p>
+                    <?php endif; ?>
                 </form>
             </div>
             
@@ -370,7 +518,14 @@ class WPNextJSRevalidate {
                         </tr>
                         <tr>
                             <th><label for="webhook_url">Webhook URL</label></th>
-                            <td><input type="url" id="webhook_url" name="url" class="regular-text" placeholder="https://your-site.com/api/revalidate" required /></td>
+                            <td>
+                                <input type="url" id="webhook_url" name="url" class="regular-text" 
+                                       placeholder="https://your-site.com/api/revalidate" 
+                                       value="<?php echo esc_attr($default_url); ?>" required />
+                                <?php if ($default_url): ?>
+                                <p class="description">Auto-filled from HEADLESS_URL</p>
+                                <?php endif; ?>
+                            </td>
                         </tr>
                         <tr>
                             <th><label for="webhook_secret">Secret Key (Optional)</label></th>
@@ -420,6 +575,7 @@ class WPNextJSRevalidate {
                         <tr>
                             <th><label>Hook Events</label></th>
                             <td>
+                                <label><input type="checkbox" name="hook_events[]" value="transition_post_status"> Transition Post Status (Recommended)</label><br>
                                 <label><input type="checkbox" name="hook_events[]" value="save_post"> Save Post</label><br>
                                 <label><input type="checkbox" name="hook_events[]" value="delete_post"> Delete Post</label><br>
                                 <label><input type="checkbox" name="hook_events[]" value="trash_post"> Trash Post</label><br>
@@ -455,6 +611,7 @@ class WPNextJSRevalidate {
                             <th>URL</th>
                             <th>Secret</th>
                             <th>Tags</th>
+                            <th>Paths</th>
                             <th>Content Types</th>
                             <th>Status</th>
                             <th>Actions</th>
@@ -463,7 +620,7 @@ class WPNextJSRevalidate {
                     <tbody>
                         <?php if (empty($webhooks)): ?>
                             <tr>
-                                <td colspan="7">No webhooks configured yet.</td>
+                                <td colspan="8">No webhooks configured yet.</td>
                             </tr>
                         <?php else: ?>
                             <?php foreach ($webhooks as $webhook): ?>
@@ -473,15 +630,18 @@ class WPNextJSRevalidate {
                                     <td>
                                         <?php 
                                         if (!empty($webhook['secret'])) {
-                                            echo 'Individual';
+                                            echo '<span style="color: orange;">Individual</span>';
+                                        } elseif (defined('HEADLESS_SECRET')) {
+                                            echo '<span style="color: green;">HEADLESS_SECRET</span>';
                                         } else {
-                                            echo 'Global';
+                                            echo '<span style="color: blue;">Global</span>';
                                         }
                                         ?>
                                     </td>
                                     <td><?php echo esc_html(implode(', ', $webhook['tags'])); ?></td>
+                                    <td><?php echo esc_html(implode(', ', $webhook['paths'])); ?></td>
                                     <td><?php echo esc_html(implode(', ', $webhook['content_types'])); ?></td>
-                                    <td><?php echo $webhook['active'] ? 'Active' : 'Inactive'; ?></td>
+                                    <td><?php echo $webhook['active'] ? '<span style="color: green;">Active</span>' : '<span style="color: red;">Inactive</span>'; ?></td>
                                     <td>
                                         <button class="button delete-webhook" data-webhook-id="<?php echo esc_attr($webhook['id']); ?>">Delete</button>
                                     </td>
@@ -491,6 +651,16 @@ class WPNextJSRevalidate {
                     </tbody>
                 </table>
             </div>
+            
+            <?php if (defined('WP_DEBUG') && WP_DEBUG): ?>
+            <div style="background: #fff; padding: 20px; margin: 20px 0; border: 1px solid #ccd0d4;">
+                <h3>Debug Information</h3>
+                <p><strong>WP_DEBUG is enabled</strong> - Check your debug.log for webhook requests and responses.</p>
+                <p><strong>Plugin Version:</strong> <?php echo WP_NEXTJS_REVALIDATE_VERSION; ?></p>
+                <p><strong>WordPress Version:</strong> <?php echo get_bloginfo('version'); ?></p>
+                <p><strong>PHP Version:</strong> <?php echo PHP_VERSION; ?></p>
+            </div>
+            <?php endif; ?>
         </div>
         
         <script>
@@ -559,6 +729,8 @@ class WPNextJSRevalidate {
                     return;
                 }
                 
+                $(this).prop('disabled', true).text('Testing...');
+                
                 $.ajax({
                     url: ajaxurl,
                     type: 'POST',
@@ -572,10 +744,13 @@ class WPNextJSRevalidate {
                     },
                     success: function(response) {
                         if (response.success) {
-                            alert('Webhook test successful! Response: ' + response.data.body);
+                            alert('✅ ' + response.data.message + '\n\nResponse Code: ' + response.data.code + '\nResponse Body: ' + response.data.body);
                         } else {
-                            alert('Webhook test failed: ' + response.data.message);
+                            alert('❌ Webhook test failed: ' + response.data.message);
                         }
+                    },
+                    complete: function() {
+                        $('#test-webhook').prop('disabled', false).text('Test Webhook');
                     }
                 });
             });
@@ -628,6 +803,7 @@ register_activation_hook(__FILE__, function() {
 
 // Deactivation hook
 register_deactivation_hook(__FILE__, function() {
-    // Clean up if needed
+    // Clean up transients
+    delete_transient('wp_nextjs_revalidate_errors');
 });
 ?>
